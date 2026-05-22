@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PassVault - مدير كلمات المرور</title>
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel">
+const { useState, useEffect, useRef, useCallback } = React;
+
+// ═══════════════════════════════════════
+//  CRYPTO — Web Crypto API (AES-256-GCM)
+// ═══════════════════════════════════════
+function buf2b64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+function b642buf(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+async function deriveKey(password, saltBytes) {
+  const raw = new TextEncoder().encode(password);
+  const keyMaterial = await crypto.subtle.importKey("raw", raw, "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    { name: "PBKDF2", salt: saltBytes, iterations: 100000, hash: "SHA-256" },
+    keyMaterial,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
+}
+
+async function deriveVerifier(password, saltBytes) {
+  const raw = new TextEncoder().encode(password + "|verify");
+  const keyMaterial = await crypto.subtle.importKey("raw", raw, "PBKDF2", false, ["deriveBits"]);
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt: saltBytes, iterations: 100000, hash: "SHA-256" },
+    keyMaterial, 256
+  );
+  return buf2b64(bits);
+}
+
+async function encryptData(obj, key) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const plain = new TextEncoder().encode(JSON.stringify(obj));
+  const cipher = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plain);
+  const result = new Uint8Array(12 + cipher.byteLength);
+  result.set(iv, 0);
+  result.set(new Uint8Array(cipher), 12);
+  return buf2b64(result);
+}
+
+async function decryptData(b64, key) {
+  const bytes = b642buf(b64);
+  const iv = bytes.slice(0, 12);
+  const cipher = bytes.slice(12);
+  const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, cipher);
+  return JSON.parse(new TextDecoder().decode(plain));
+}
+
+// ═══════════════════════════════════════
+//  STORAGE (Normalized for LocalStorage)
+// ═══════════════════════════════════════
+async function stGet(key) {
+  try { return localStorage.getItem(key); }
+  catch { return null; }
+}
+async function stSet(key, value) {
+  try { localStorage.setItem(key, value); return true; }
+  catch (e) { console.warn("storage write failed:", e); return false; }
+}
+
+// ═══════════════════════════════════════
+//  HELPERS
+// ═══════════════════════════════════════
+function generatePassword(len = 16, useUpper = true, useLower = true, useNums = true, useSyms = true) {
+  let chars = "";
+  if (useLower) chars += "abcdefghijkmnpqrstuvwxyz";
+  if (useUpper) chars += "ABCDEFGHJKLMNPQRSTUVWXYZ";
+  if (useNums)  chars += "23456789";
+  if (useSyms)  chars += "!@#$%^&*-_+=?";
+  if (!chars)   chars  = "abcdefghijklmnopqrstuvwxyz0123456789";
+  const arr = crypto.getRandomValues(new Uint8Array(len));
+  return Array.from(arr, b => chars[b % chars.length]).join("");
+}
+
+function getStrength(pw) {
+  if (!pw) return { pct: 0, label: "", color: "#374151" };
+  let s = 0;
+  if (pw.length >= 8)  s++;
+  if (pw.length >= 12) s++;
+  if (pw.length >= 16) s++;
+  if (/[A-Z]/.test(pw)) s++;
+  if (/[0-9]/.test(pw)) s++;
+  if (/[^A-Za-z0-9]/.test(pw)) s++;
+  if (s <= 2) return { pct: 18,  label: "ضعيفة",  color: "#ef4444" };
+  if (s <= 4) return { pct: 55,  label: "متوسطة", color: "#f59e0b" };
+  return             { pct: 100, label: "قوية",    color: "#22c55e" };
+}
+
+const emptyForm = () => ({ site: "", username: "", password: "", url: "", notes: "" });
+
+// ═══════════════════════════════════════
+//  ROOT COMPONENT
+// ═══════════════════════════════════════
+function PassVault() {
+  const [view,      setView]      = useState("boot");
+  const [masterKey, setMasterKey] = useState(null);
+  const [entries,   setEntries]   = useState([]);
+  const [dark,      setDark]      = useState(true);
+  const [search,    setSearch]    = useState("");
+  const [modal,     setModal]     = useState(null);
+  const [form,      setForm]      = useState(emptyForm());
+  const [showFp,    setShowFp]    = useState(false);
+  const [visIds,    setVisIds]    = useState(new Set());
+  const [copiedId,  setCopiedId]  = useState(null);
+  const [showGen,   setShowGen]   = useState(false);
+  const [genLen,    setGenLen]    = useState(16);
+  const [genOpts,   setGenOpts]   = useState({ u: true, l: true, n: true, s: true });
+  const [mpInput,   setMpInput]   = useState("");
+  const [cpInput,   setCpInput]   = useState("");
+  const [showMp,    setShowMp]    = useState(false);
+  const [err,       setErr]       = useState("");
+  const [toast,     setToast]     = useState("");
+  const [busy,      setBusy]      = useState(false);
+
+  const lockRef  = useRef(null);
+  const fileRef  = useRef(null);
+
+  // ── Boot ──
+  useEffect(() => {
+    async function boot() {
+      if (!window.crypto?.subtle) { setView("nocrypto"); return; }
+      const verifier = await stGet("pv_verifier");
+      setView(verifier ? "login" : "setup");
+    }
+    boot();
+  }, []);
+
+  // ── Auto-lock ──
+  const doLock = useCallback(() => {
+    setMasterKey(null); setEntries([]); setMpInput("");
+    setSearch(""); setModal(null); setView("login");
+  }, []);
+
+  const resetLock = useCallback(() => {
+    clearTimeout(lockRef.current);
+    lockRef.current = setTimeout(doLock, 5 * 60 * 1000);
+  }, [doLock]);
+
+  useEffect(() => {
+    if (!masterKey) return;
+    const events = ["mousemove", "keydown", "click"];
+    events.forEach(ev => window.addEventListener(ev, resetLock));
+    resetLock();
+    return () => {
+      events.forEach(ev => window.removeEventListener(ev, resetLock));
+      clearTimeout(lockRef.current);
+    };
+  }, [masterKey, resetLock]);
+
+  function showToast(msg) {
+    setToast(msg);
+    setTimeout(() => setToast(""), 2800);
+  }
+
+  async function persist(data, key) {
+    const enc = await encryptData(data, key || masterKey);
+    await stSet("pv_data", enc);
+    setEntries(data);
+  }
+
+  // ── Setup ──
+  async function handleSetup(e) {
+    e.preventDefault();
+    setErr(""); setBusy(true);
+    if (mpInput.length < 8) { setErr("كلمة المرور يجب أن تكون 8 أحرف على الأقل"); setBusy(false); return; }
+    if (mpInput !== cpInput) { setErr("كلمتا المرور غير متطابقتين"); setBusy(false); return; }
+    try {
+      const salt      = crypto.getRandomValues(new Uint8Array(16));
+      const saltB64   = buf2b64(salt);
+      const verifier  = await deriveVerifier(mpInput, salt);
+      const key       = await deriveKey(mpInput, salt);
+      const encEmpty  = await encryptData([], key);
+      await stSet("pv_salt",     saltB64);
+      await stSet("pv_verifier", verifier);
+      await stSet("pv_data",      encEmpty);
+      setMasterKey(key); setEntries([]);
+      setMpInput(""); setCpInput("");
+      setView("vault");
+    } catch (ex) {
+      setErr("خطأ في إنشاء الخزينة: " + ex.message);
+    }
+    setBusy(false);
+  }
+
+  // ── Login ──
+  async function handleLogin(e) {
+    e.preventDefault();
+    setErr(""); setBusy(true);
+    try {
+      const saltB64  = await stGet("pv_salt");
+      const stored   = await stGet("pv_verifier");
+      const encData  = await stGet("pv_data");
+      if (!saltB64 || !stored) {
+        setErr("بيانات الخزينة غير موجودة. أعد الإعداد.");
+        setBusy(false); return;
+      }
+      const salt     = b642buf(saltB64);
+      const verifier = await deriveVerifier(mpInput, salt);
+      if (verifier !== stored) {
+        setErr("❌ كلمة المرور غير صحيحة");
+        setBusy(false); return;
+      }
+      const key  = await deriveKey(mpInput, salt);
+      const data = encData ? await decryptData(encData, key) : [];
+      setMasterKey(key); setEntries(data); setMpInput(""); setView("vault");
+    } catch (ex) {
+      setErr("❌ فشل تسجيل الدخول");
+      console.error(ex);
+    }
+    setBusy(false);
+  }
+
+  // ── Modal helpers ──
+  function openAdd() { setForm(emptyForm()); setModal("add"); setErr(""); setShowGen(false); setShowFp(false); }
+  function openEdit(en) { setForm({ ...en }); setModal(en); setErr(""); setShowGen(false); setShowFp(false); }
+
+  async function handleSave(e) {
+    e.preventDefault(); setErr("");
+    if (!form.site)     { setErr("اسم الموقع مطلوب");  return; }
+    if (!form.password) { setErr("كلمة المرور مطلوبة"); return; }
+    const entry = { ...form, id: modal === "add" ? String(Date.now()) : modal.id, ts: new Date().toISOString() };
+    const next  = modal === "add" ? [...entries, entry] : entries.map(en => en.id === modal.id ? entry : en);
+    await persist(next);
+    setModal(null); setForm(emptyForm());
+    showToast(modal === "add" ? "✅ تم حفظ الحساب" : "✅ تم تحديث الحساب");
+  }
+
+  async function handleDelete(id) {
+    if (!window.confirm("حذف هذا الحساب نهائيًا؟")) return;
+    await persist(entries.filter(en => en.id !== id));
+    showToast("🗑️ تم حذف الحساب");
+  }
+
+  async function copyText(text, id) {
+    try { await navigator.clipboard.writeText(text); }
+    catch {
+      const ta = document.createElement("textarea");
+      ta.value = text; document.body.appendChild(ta);
+      ta.select(); document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    setCopiedId(id); setTimeout(() => setCopiedId(null), 2000);
+  }
+
+  function toggleVis(id) {
+    setVisIds(p => { const s = new Set(p); s.has(id) ? s.delete(id) : s.add(id); return s; });
+  }
+
+  function exportVault() {
+    const blob = new Blob([JSON.stringify({ v:1, entries, ts:new Date().toISOString() }, null, 2)], { type:"application/json" });
+    const a = Object.assign(document.createElement("a"), { href:URL.createObjectURL(blob), download:"passvault_backup.json" });
+    a.click(); URL.revokeObjectURL(a.href);
+  }
+
+  function importVault(e) {
+    const file = e.target.files[0]; if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async ev => {
+      try {
+        const { entries: imp } = JSON.parse(ev.target.result);
+        if (!Array.isArray(imp)) throw new Error("تنسيق غير صحيح");
+        const merged = [...entries];
+        imp.forEach(x => { if (!merged.find(y => y.id === x.id)) merged.push(x); });
+        await persist(merged);
+        showToast(`✅ تم استيراد ${imp.length} حساب`);
+      } catch { showToast("❌ خطأ في الملف"); }
+    };
+    reader.readAsText(file);
+    e.target.value = "";
+  }
+
+  async function resetVault() {
+    if (!window.confirm("⚠️ حذف كل البيانات نهائيًا؟")) return;
+    localStorage.clear();
+    setMasterKey(null); setEntries([]); setView("setup");
+  }
+
+  const filtered = entries.filter(en =>
+    en.site.toLowerCase().includes(search.toLowerCase()) ||
+    (en.username||"").toLowerCase().includes(search.toLowerCase())
+  );
+
+  const formStr = getStrength(form.password);
+
+  // ── THEME ──
+  const D = dark;
+  const T = {
+    bg:    D?"#060a14":"#eef1f6",
+    surf:  D?"#0c1422":"#ffffff",
+    surf2: D?"#0f1c2e":"#f4f6f9",
+    bdr:   D?"#1b3050":"#dde3ec",
+    txt:   D?"#e0eaf8":"#1a2535",
+    dim:   D?"#3d5a7a":"#8899aa",
+    acc:   "#0ea5e9",
+    accBg: D?"rgba(14,165,233,.14)":"rgba(14,165,233,.08)",
+    grn:   "#22c55e",
+    red:   "#ef4444",
+    yel:   "#f59e0b",
+  };
+
+  const inp = {
+    width:"100%", background:T.surf2, border:`1px solid ${T.bdr}`,
+    borderRadius:8, padding:"10px 14px", color:T.txt, fontSize:14,
+    outline:"none", boxSizing:"border-box", fontFamily:"inherit",
+    transition:"border-color .2s, box-shadow .2s",
+  };
+  const lbl = { fontSize:11, color:T.dim, marginBottom:5, display:"block", fontWeight:700, textTransform:"uppercase", letterSpacing:.9 };
+  const btn = (v="pr") => ({
+    padding:"9px 18px", borderRadius:8, border:"none", cursor:"pointer",
+    fontSize:13, fontWeight:600, fontFamily:"inherit", transition:"opacity .15s, transform .1s",
+    background: v==="pr"?T.acc : v==="rd"?T.red : v==="gh"?"transparent":T.surf2,
+    color: ["pr","rd"].includes(v)?"#fff":T.txt,
+    border: v==="gh"?`1px solid ${T.bdr}`:"none",
+  });
+
+  const css = `
+    *{box-sizing:border-box;margin:0;padding:0}
+    @keyframes fadeUp{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:translateY(0)}}
+    @keyframes slideIn{from{opacity:0;transform:scale(.95)}to{opacity:1;transform:scale(1)}}
+    @keyframes spin{to{transform:rotate(360deg)}}
+    .hcard{transition:border-color .2s,box-shadow .2s}
+    .hcard:hover{border-color:${T.acc}!important;box-shadow:0 4px 24px rgba(14,165,233,.12)!important}
+    .ibtn{background:none;border:none;cursor:pointer;border-radius:6px;padding:4px 7px;color:${T.dim};font-size:15px;line-height:1}
+    .ibtn:hover{background:${T.accBg};color:${T.acc}}
+    input:focus{border-color:${T.acc}!important;box-shadow:0 0 0 3px rgba(14,165,233,.2)!important}
+  `;
+
+  if (view === "boot") return <div style={{ minHeight:"100vh",background:T.bg }} />;
+
+  if (view === "nocrypto") return (
+    <div style={{ minHeight:"100vh",background:T.bg,display:"flex",alignItems:"center",justifyContent:"center",padding:20 }}>
+      <div style={{ background:T.surf,border:`1px solid ${T.red}`,borderRadius:16,padding:30,maxWidth:400,textAlign:"center" }}>
+        <h2 style={{ color:T.red }}>التشفير غير متاح</h2>
+      </div>
+    </div>
+  );
+
+  if (view === "setup" || view === "login") {
+    const isSetup = view === "setup";
+    const mpStr = getStrength(mpInput);
+    return (
+      <div style={{ minHeight:"100vh",background:T.bg,color:T.txt,display:"flex",alignItems:"center",justifyContent:"center",padding:20, fontFamily:"sans-serif" }}>
+        <style>{css}</style>
+        <div style={{ width:"100%",maxWidth:400,animation:"fadeUp .4s" }}>
+          <div style={{ textAlign:"center",marginBottom:24 }}>
+             <h1 style={{ color:T.acc }}>PassVault</h1>
+             <p style={{ color:T.dim }}>{isSetup?"إنشاء خزينة جديدة":"أدخل كلمة المرور الرئيسية"}</p>
+          </div>
+          <div style={{ background:T.surf,padding:24,borderRadius:16,border:`1px solid ${T.bdr}` }}>
+             <form onSubmit={isSetup?handleSetup:handleLogin}>
+                <label style={lbl}>كلمة المرور</label>
+                <input type="password" value={mpInput} onChange={e=>setMpInput(e.target.value)} style={{...inp, marginBottom:10}} autoFocus />
+                {isSetup && <input type="password" value={cpInput} placeholder="تأكيد كلمة المرور" onChange={e=>setCpInput(e.target.value)} style={{...inp, marginBottom:10}} />}
+                <button type="submit" disabled={busy} style={{...btn("pr"), width:"100%", marginTop:10}}>
+                   {busy ? "⏳ معالجة..." : isSetup ? "إنشاء" : "دخول"}
+                </button>
+             </form>
+             {!isSetup && <button onClick={resetVault} style={{background:"none", border:"none", color:T.dim, cursor:"pointer", width:"100%", marginTop:15, fontSize:12}}>نسيت كلمة المرور؟</button>}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div style={{ minHeight:"100vh",background:T.bg,color:T.txt,fontFamily:"sans-serif" }}>
+      <style>{css}</style>
+      
+      {/* Header */}
+      <div style={{ background:T.surf, padding:"12px 20px", display:"flex", alignItems:"center", borderBottom:`1px solid ${T.bdr}`, sticky:"top" }}>
+        <b style={{ color:T.acc, fontSize:18 }}>PassVault</b>
+        <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="بحث..." style={{...inp, maxWidth:200, margin:"0 15px", padding:"6px 12px"}} />
+        <div style={{ flex:1 }} />
+        <button onClick={openAdd} style={btn("pr")}>➕ إضافة</button>
+        <button onClick={doLock} style={{...btn("gh"), marginLeft:8}}>🔒</button>
+      </div>
+
+      {/* Grid */}
+      <div style={{ padding:20, display:"grid", gridTemplateColumns:"repeat(auto-fill, minmax(300px, 1fr))", gap:15 }}>
+        {filtered.map(en => (
+          <div key={en.id} className="hcard" style={{ background:T.surf, padding:16, borderRadius:12, border:`1px solid ${T.bdr}` }}>
+            <div style={{ display:"flex", justifyContent:"space-between", marginBottom:10 }}>
+              <b>{en.site}</b>
+              <div>
+                <button onClick={()=>openEdit(en)} className="ibtn">✏️</button>
+                <button onClick={()=>handleDelete(en.id)} className="ibtn" style={{color:T.red}}>🗑️</button>
+              </div>
+            </div>
+            <div style={{ background:T.surf2, padding:8, borderRadius:8, fontSize:13, marginBottom:5 }}>
+              <span style={{color:T.dim}}>👤 </span> {en.username || "---"}
+            </div>
+            <div style={{ background:T.surf2, padding:8, borderRadius:8, fontSize:13, display:"flex", alignItems:"center" }}>
+              <span style={{color:T.dim}}>🔑 </span> 
+              <span style={{flex:1, marginLeft:5, fontFamily:"monospace"}}>
+                {visIds.has(en.id) ? en.password : "••••••••"}
+              </span>
+              <button onClick={()=>toggleVis(en.id)} className="ibtn">{visIds.has(en.id)?"🙈":"👁"}</button>
+              <button onClick={()=>copyText(en.password, en.id)} className="ibtn">{copiedId===en.id?"✅":"📋"}</button>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {/* Modal */}
+      {modal && (
+        <div style={{ position:"fixed", inset:0, background:"rgba(0,0,0,0.8)", display:"flex", alignItems:"center", justifyContent:"center", zIndex:100 }}>
+          <div style={{ background:T.surf, padding:25, borderRadius:16, width:"90%", maxWidth:450 }}>
+            <h3>{modal === "add" ? "حساب جديد" : "تعديل حساب"}</h3>
+            <form onSubmit={handleSave} style={{ marginTop:15 }}>
+              <label style={lbl}>الموقع</label>
+              <input value={form.site} onChange={e=>setForm({...form, site:e.target.value})} style={{...inp, marginBottom:12}} />
+              <label style={lbl}>المستخدم</label>
+              <input value={form.username} onChange={e=>setForm({...form, username:e.target.value})} style={{...inp, marginBottom:12}} />
+              <label style={lbl}>كلمة المرور</label>
+              <div style={{ position:"relative" }}>
+                <input type={showFp?"text":"password"} value={form.password} onChange={e=>setForm({...form, password:e.target.value})} style={inp} />
+                <button type="button" onClick={()=>setShowGen(!showGen)} style={{position:"absolute", right:5, top:5, background:T.accBg, border:"none", borderRadius:4, cursor:"pointer"}}>🎲</button>
+              </div>
+
+              {showGen && (
+                <div style={{ background:T.surf2, padding:10, borderRadius:8, marginTop:10 }}>
+                  <input type="range" min="8" max="32" value={genLen} onChange={e=>setGenLen(e.target.value)} style={{width:"100%"}} />
+                  <button type="button" onClick={()=>setForm({...form, password: generatePassword(genLen)})} style={{...btn("gh"), width:"100%", marginTop:5, fontSize:11}}>توليد عشوائي ({genLen})</button>
+                </div>
+              )}
+
+              <div style={{ display:"flex", gap:10, marginTop:20 }}>
+                <button type="submit" style={{...btn("pr"), flex:1}}>حفظ</button>
+                <button type="button" onClick={()=>setModal(null)} style={{...btn("gh"), flex:1}}>إلغاء</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+      
+      {toast && <div style={{ position:"fixed", bottom:20, left:20, background:T.grn, color:"#fff", padding:"8px 16px", borderRadius:8 }}>{toast}</div>}
+    </div>
+  );
+}
+
+ReactDOM.render(<PassVault />, document.getElementById('root'));
+  </script>
+</body>
+</html>
